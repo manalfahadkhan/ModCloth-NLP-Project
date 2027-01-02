@@ -1,0 +1,17 @@
+{
+    "target": "fit",
+    "embedding_source": "Assignment 2 FastText",
+    "embedding_dimension": 100,
+    "vocabulary_size": 15000,
+    "maximum_sequence_length": 100,
+    "padding_index": 0,
+    "unknown_index": 1,
+    "embedding_trainable": false,
+    "padding_masking": true,
+    "lstm_units": 64,
+    "dropout": 0.3,
+    "batch_size": 32,
+    "epochs": 25,
+    "learning_rate": 0.001,
+    "random_seed": 42
+}
