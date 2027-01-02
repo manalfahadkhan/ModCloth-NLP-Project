@@ -1,4 +1,6 @@
 import os
+import re
+import time
 import json
 import random
 import numpy as np
@@ -6,10 +8,9 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import tensorflow as tf
 
+from gensim.models import FastText
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.decomposition import TruncatedSVD
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -18,24 +19,22 @@ from sklearn.metrics import (
     classification_report,
     ConfusionMatrixDisplay
 )
-
 from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Dense, Embedding, SimpleRNN, Dropout
+from tensorflow.keras.layers import Input, Dense, Dropout, Embedding, SimpleRNN
 from tensorflow.keras.callbacks import EarlyStopping
 
 
-# -----------------------------
-# 1. SETTINGS
-# -----------------------------
+# ---------------- SETTINGS ----------------
 
 random.seed(42)
 np.random.seed(42)
 tf.random.set_seed(42)
 
 DATA_PATH = "data/processed/manal_cleaned.csv"
-RESULTS_DIR = "results"
+FASTTEXT_PATH = "models/embeddings/fasttext.model"
+RESULTS_DIR = "results/assignment3"
 
 TEXT_COLUMN = "clean_text"
 TARGETS = ["fit", "quality"]
@@ -48,133 +47,133 @@ BATCH_SIZE = 64
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
-# -----------------------------
-# 2. LOAD AND CLEAN DATA
-# -----------------------------
+# ---------------- LOAD DATA ----------------
+
+print("Loading dataset...")
 
 df = pd.read_csv(DATA_PATH)
-
 df[TEXT_COLUMN] = df[TEXT_COLUMN].fillna("").astype(str)
 df = df[df[TEXT_COLUMN].str.strip() != ""]
 
-print("Dataset loaded successfully!")
-print("Dataset shape:", df.shape)
+print("Loading pretrained FastText model...")
+
+fasttext_model = FastText.load(FASTTEXT_PATH)
+wv = fasttext_model.wv
+EMBEDDING_DIM = wv.vector_size
+
+print("FastText loaded. Embedding size:", EMBEDDING_DIM)
 
 
-# -----------------------------
-# 3. FUNCTION TO EVALUATE MODEL
-# -----------------------------
+# ---------------- TEXT VECTORS FOR ANN ----------------
 
-def evaluate_model(model_name, target, y_test, predictions, classes):
+def get_mean_vectors(texts):
+    vectors = []
 
-    accuracy = accuracy_score(y_test, predictions)
+    for text in texts:
+        words = re.findall(r"\b\w+\b", str(text).lower())
+        word_vectors = []
 
-    precision = precision_score(
-        y_test, predictions, average="weighted", zero_division=0
-    )
+        for word in words:
+            try:
+                word_vectors.append(wv[word])
+            except KeyError:
+                continue
 
-    recall = recall_score(
-        y_test, predictions, average="weighted", zero_division=0
-    )
+        if word_vectors:
+            vectors.append(np.mean(word_vectors, axis=0))
+        else:
+            vectors.append(np.zeros(EMBEDDING_DIM))
 
-    f1 = f1_score(
-        y_test, predictions, average="weighted", zero_division=0
-    )
+    return np.array(vectors, dtype=np.float32)
 
-    print("\n", model_name, "-", target)
-    print("Accuracy:", accuracy)
-    print("Precision:", precision)
-    print("Recall:", recall)
-    print("F1 Score:", f1)
 
-    print("\nClassification Report:")
-    print(
-        classification_report(
-            y_test,
-            predictions,
-            labels=np.arange(len(classes)),
-            target_names=[str(c) for c in classes],
-            zero_division=0
-        )
-    )
+# ---------------- METRICS AND RESULTS ----------------
 
-    report = pd.DataFrame([{
+def evaluate_model(model, X_test, y_test, class_names,
+                   target, model_name, prediction_function):
+
+    y_prob = model.predict(X_test, verbose=0)
+    y_pred = np.argmax(y_prob, axis=1)
+
+    metrics = {
         "Model": model_name,
         "Target": target,
-        "Accuracy": accuracy,
-        "Precision": precision,
-        "Recall": recall,
-        "F1 Score": f1
-    }])
+        "Accuracy": accuracy_score(y_test, y_pred),
+        "Macro Precision": precision_score(
+            y_test, y_pred, average="macro", zero_division=0
+        ),
+        "Macro Recall": recall_score(
+            y_test, y_pred, average="macro", zero_division=0
+        ),
+        "Macro F1": f1_score(
+            y_test, y_pred, average="macro", zero_division=0
+        ),
+        "Weighted Precision": precision_score(
+            y_test, y_pred, average="weighted", zero_division=0
+        ),
+        "Weighted Recall": recall_score(
+            y_test, y_pred, average="weighted", zero_division=0
+        ),
+        "Weighted F1": f1_score(
+            y_test, y_pred, average="weighted", zero_division=0
+        ),
+        "Parameters": model.count_params()
+    }
 
-    report.to_csv(
-        f"{RESULTS_DIR}/{model_name}_{target}_metrics.csv",
+    print(f"\n{model_name} - {target} results")
+    print(classification_report(
+        y_test, y_pred, target_names=class_names, zero_division=0
+    ))
+
+    report = classification_report(
+        y_test, y_pred, target_names=class_names, zero_division=0
+    )
+
+    report_path = os.path.join(
+        RESULTS_DIR, f"{model_name}_{target}_classification_report.txt"
+    )
+    with open(report_path, "w", encoding="utf-8") as file:
+        file.write(report)
+
+    pd.DataFrame([metrics]).to_csv(
+        os.path.join(RESULTS_DIR, f"{model_name}_{target}_metrics.csv"),
         index=False
     )
 
     # Confusion matrix
-    ConfusionMatrixDisplay.from_predictions(
-        y_test,
-        predictions,
-        labels=np.arange(len(classes)),
-        display_labels=[str(c) for c in classes],
-        xticks_rotation=45
+    display = ConfusionMatrixDisplay.from_predictions(
+        y_test, y_pred, display_labels=class_names, xticks_rotation=45
     )
-
     plt.title(f"{model_name} - {target} Confusion Matrix")
     plt.tight_layout()
     plt.savefig(
-        f"{RESULTS_DIR}/{model_name}_{target}_confusion_matrix.png"
+        os.path.join(
+            RESULTS_DIR, f"{model_name}_{target}_confusion_matrix.png"
+        )
     )
     plt.close()
 
+    return y_pred, metrics
 
-# -----------------------------
-# 4. TRAIN ANN MODEL
-# -----------------------------
 
-def train_ann(X_train, X_test, y_train, y_test, target, classes):
+# ---------------- ANN MODEL ----------------
+
+def train_ann(X_train, X_val, X_test, y_train, y_val, y_test,
+              class_names, target, test_texts):
 
     print(f"\nTraining ANN for {target}...")
 
-    vectorizer = TfidfVectorizer(
-        max_features=5000,
-        stop_words="english"
-    )
-
-    X_train_tfidf = vectorizer.fit_transform(X_train)
-    X_test_tfidf = vectorizer.transform(X_test)
-
-    # Convert sparse TF-IDF data into smaller dense vectors
-    components = min(
-        200,
-        X_train_tfidf.shape[0] - 1,
-        X_train_tfidf.shape[1] - 1
-    )
-
-    if components < 1:
-        raise ValueError("Not enough data/features to train ANN.")
-
-    svd = TruncatedSVD(
-        n_components=components,
-        random_state=42
-    )
-
-    X_train_ann = svd.fit_transform(X_train_tfidf)
-    X_test_ann = svd.transform(X_test_tfidf)
-
-    number_of_classes = len(classes)
-
     model = Sequential([
-        tf.keras.Input(shape=(components,)),
+        Input(shape=(EMBEDDING_DIM,)),
         Dense(128, activation="relu"),
         Dropout(0.3),
         Dense(64, activation="relu"),
-        Dense(number_of_classes, activation="softmax")
+        Dropout(0.2),
+        Dense(len(class_names), activation="softmax")
     ])
 
     model.compile(
-        optimizer="adam",
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
         loss="sparse_categorical_crossentropy",
         metrics=["accuracy"]
     )
@@ -185,36 +184,34 @@ def train_ann(X_train, X_test, y_train, y_test, target, classes):
         restore_best_weights=True
     )
 
+    start = time.time()
+
     history = model.fit(
-        X_train_ann,
-        y_train,
-        validation_split=0.2,
+        X_train, y_train,
+        validation_data=(X_val, y_val),
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
         callbacks=[early_stop],
         verbose=1
     )
 
-    probabilities = model.predict(X_test_ann, verbose=0)
-    predictions = np.argmax(probabilities, axis=1)
+    training_time = time.time() - start
 
-    model.save(f"{RESULTS_DIR}/ANN_{target}.keras")
+    model.save(os.path.join(RESULTS_DIR, f"ANN_{target}.keras"))
 
-    import joblib
-    joblib.dump(
-        vectorizer,
-        f"{RESULTS_DIR}/ANN_{target}_vectorizer.pkl"
-    )
-    joblib.dump(
-        svd,
-        f"{RESULTS_DIR}/ANN_{target}_svd.pkl"
+    y_pred, metrics = evaluate_model(
+        model, X_test, y_test, class_names,
+        target, "ANN", None
     )
 
-    evaluate_model(
-        "ANN", target, y_test, predictions, classes
+    metrics["Training Time (seconds)"] = training_time
+
+    pd.DataFrame([metrics]).to_csv(
+        os.path.join(RESULTS_DIR, f"ANN_{target}_metrics.csv"),
+        index=False
     )
 
-    # Accuracy graph
+    # Training accuracy plot
     plt.plot(history.history["accuracy"], label="Training Accuracy")
     plt.plot(history.history["val_accuracy"], label="Validation Accuracy")
     plt.title(f"ANN - {target} Accuracy")
@@ -222,55 +219,91 @@ def train_ann(X_train, X_test, y_train, y_test, target, classes):
     plt.ylabel("Accuracy")
     plt.legend()
     plt.tight_layout()
-    plt.savefig(f"{RESULTS_DIR}/ANN_{target}_accuracy.png")
+    plt.savefig(os.path.join(RESULTS_DIR, f"ANN_{target}_accuracy.png"))
     plt.close()
 
+    # Save five incorrect predictions
+    errors = []
+    for i in range(len(y_test)):
+        if y_pred[i] != y_test[i]:
+            errors.append({
+                "Text": test_texts[i],
+                "Actual": class_names[y_test[i]],
+                "Predicted": class_names[y_pred[i]]
+            })
 
-# -----------------------------
-# 5. TRAIN SIMPLE RNN MODEL
-# -----------------------------
-
-def train_rnn(X_train, X_test, y_train, y_test, target, classes):
-
-    print(f"\nTraining Simple RNN for {target}...")
-
-    tokenizer = Tokenizer(
-        num_words=MAX_WORDS,
-        oov_token="<OOV>"
+    pd.DataFrame(errors[:5]).to_csv(
+        os.path.join(RESULTS_DIR, f"ANN_{target}_incorrect_examples.csv"),
+        index=False
     )
 
-    tokenizer.fit_on_texts(X_train)
-
-    train_sequences = tokenizer.texts_to_sequences(X_train)
-    test_sequences = tokenizer.texts_to_sequences(X_test)
-
-    X_train_pad = pad_sequences(
-        train_sequences,
-        maxlen=MAX_LENGTH,
-        padding="post",
-        truncating="post"
+    # Five raw-text prediction examples
+    examples = test_texts[:5]
+    example_vectors = get_mean_vectors(examples)
+    example_predictions = np.argmax(
+        model.predict(example_vectors, verbose=0), axis=1
     )
 
-    X_test_pad = pad_sequences(
-        test_sequences,
-        maxlen=MAX_LENGTH,
-        padding="post",
-        truncating="post"
+    pd.DataFrame({
+        "Text": examples,
+        "Predicted": [class_names[i] for i in example_predictions]
+    }).to_csv(
+        os.path.join(RESULTS_DIR, f"ANN_{target}_five_predictions.csv"),
+        index=False
     )
 
-    number_of_classes = len(classes)
+    print("ANN completed for", target)
+
+
+# ---------------- RNN MODEL ----------------
+
+def train_rnn(train_texts, val_texts, test_texts,
+              y_train, y_val, y_test, class_names, target):
+
+    print(f"\nTraining RNN for {target}...")
+
+    tokenizer = Tokenizer(num_words=MAX_WORDS, oov_token="<OOV>")
+    tokenizer.fit_on_texts(train_texts)
+
+    X_train = pad_sequences(
+        tokenizer.texts_to_sequences(train_texts),
+        maxlen=MAX_LENGTH, padding="post", truncating="post"
+    )
+    X_val = pad_sequences(
+        tokenizer.texts_to_sequences(val_texts),
+        maxlen=MAX_LENGTH, padding="post", truncating="post"
+    )
+    X_test = pad_sequences(
+        tokenizer.texts_to_sequences(test_texts),
+        maxlen=MAX_LENGTH, padding="post", truncating="post"
+    )
+
+    embedding_matrix = np.zeros((MAX_WORDS, EMBEDDING_DIM))
+
+    for word, index in tokenizer.word_index.items():
+        if index < MAX_WORDS:
+            try:
+                embedding_matrix[index] = wv[word]
+            except KeyError:
+                pass
 
     model = Sequential([
-        tf.keras.Input(shape=(MAX_LENGTH,)),
-        Embedding(MAX_WORDS, 64, mask_zero=True),
+        Input(shape=(MAX_LENGTH,)),
+        Embedding(
+            input_dim=MAX_WORDS,
+            output_dim=EMBEDDING_DIM,
+            weights=[embedding_matrix],
+            mask_zero=True,
+            trainable=True
+        ),
         SimpleRNN(64),
         Dropout(0.3),
         Dense(32, activation="relu"),
-        Dense(number_of_classes, activation="softmax")
+        Dense(len(class_names), activation="softmax")
     ])
 
     model.compile(
-        optimizer="adam",
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
         loss="sparse_categorical_crossentropy",
         metrics=["accuracy"]
     )
@@ -281,33 +314,41 @@ def train_rnn(X_train, X_test, y_train, y_test, target, classes):
         restore_best_weights=True
     )
 
+    start = time.time()
+
     history = model.fit(
-        X_train_pad,
-        y_train,
-        validation_split=0.2,
+        X_train, y_train,
+        validation_data=(X_val, y_val),
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
         callbacks=[early_stop],
         verbose=1
     )
 
-    probabilities = model.predict(X_test_pad, verbose=0)
-    predictions = np.argmax(probabilities, axis=1)
+    training_time = time.time() - start
 
-    model.save(f"{RESULTS_DIR}/RNN_{target}.keras")
+    model.save(os.path.join(RESULTS_DIR, f"RNN_{target}.keras"))
 
+    tokenizer_json = tokenizer.to_json()
     with open(
-        f"{RESULTS_DIR}/RNN_{target}_tokenizer.json",
-        "w",
-        encoding="utf-8"
+        os.path.join(RESULTS_DIR, f"RNN_{target}_tokenizer.json"),
+        "w", encoding="utf-8"
     ) as file:
-        file.write(tokenizer.to_json())
+        file.write(tokenizer_json)
 
-    evaluate_model(
-        "RNN", target, y_test, predictions, classes
+    y_pred, metrics = evaluate_model(
+        model, X_test, y_test, class_names,
+        target, "RNN", None
     )
 
-    # Accuracy graph
+    metrics["Training Time (seconds)"] = training_time
+
+    pd.DataFrame([metrics]).to_csv(
+        os.path.join(RESULTS_DIR, f"RNN_{target}_metrics.csv"),
+        index=False
+    )
+
+    # Training accuracy plot
     plt.plot(history.history["accuracy"], label="Training Accuracy")
     plt.plot(history.history["val_accuracy"], label="Validation Accuracy")
     plt.title(f"RNN - {target} Accuracy")
@@ -315,13 +356,46 @@ def train_rnn(X_train, X_test, y_train, y_test, target, classes):
     plt.ylabel("Accuracy")
     plt.legend()
     plt.tight_layout()
-    plt.savefig(f"{RESULTS_DIR}/RNN_{target}_accuracy.png")
+    plt.savefig(os.path.join(RESULTS_DIR, f"RNN_{target}_accuracy.png"))
     plt.close()
 
+    # Save five incorrect predictions
+    errors = []
+    for i in range(len(y_test)):
+        if y_pred[i] != y_test[i]:
+            errors.append({
+                "Text": test_texts[i],
+                "Actual": class_names[y_test[i]],
+                "Predicted": class_names[y_pred[i]]
+            })
 
-# -----------------------------
-# 6. RUN BOTH MODELS
-# -----------------------------
+    pd.DataFrame(errors[:5]).to_csv(
+        os.path.join(RESULTS_DIR, f"RNN_{target}_incorrect_examples.csv"),
+        index=False
+    )
+
+    # Five raw-text prediction examples
+    examples = test_texts[:5]
+    example_sequences = pad_sequences(
+        tokenizer.texts_to_sequences(examples),
+        maxlen=MAX_LENGTH, padding="post", truncating="post"
+    )
+    example_predictions = np.argmax(
+        model.predict(example_sequences, verbose=0), axis=1
+    )
+
+    pd.DataFrame({
+        "Text": examples,
+        "Predicted": [class_names[i] for i in example_predictions]
+    }).to_csv(
+        os.path.join(RESULTS_DIR, f"RNN_{target}_five_predictions.csv"),
+        index=False
+    )
+
+    print("RNN completed for", target)
+
+
+# ---------------- RUN BOTH MODELS ----------------
 
 for target in TARGETS:
 
@@ -331,35 +405,73 @@ for target in TARGETS:
 
     target_df = df.dropna(subset=[target]).copy()
 
-    X = target_df[TEXT_COLUMN].values
+    texts = target_df[TEXT_COLUMN].tolist()
 
     encoder = LabelEncoder()
-    y = encoder.fit_transform(target_df[target].astype(str))
+    labels = encoder.fit_transform(target_df[target].astype(str))
+    class_names = encoder.classes_.tolist()
 
-    # Save class names for future predictions
-    np.save(
-        f"{RESULTS_DIR}/{target}_classes.npy",
-        encoder.classes_
-    )
+    # Same 70/15/15 split for ANN and RNN
+    all_indices = np.arange(len(texts))
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=0.2,
+    train_indices, temp_indices = train_test_split(
+        all_indices,
+        test_size=0.30,
         random_state=42,
-        stratify=y
+        stratify=labels
     )
+
+    val_indices, test_indices = train_test_split(
+        temp_indices,
+        test_size=0.50,
+        random_state=42,
+        stratify=labels[temp_indices]
+    )
+
+    # Save split information for the LSTM team member
+    split_data = target_df.iloc[
+        np.concatenate([train_indices, val_indices, test_indices])
+    ].copy()
+
+    split_data["split"] = (
+        ["train"] * len(train_indices)
+        + ["validation"] * len(val_indices)
+        + ["test"] * len(test_indices)
+    )
+
+    split_data.to_csv(
+        os.path.join(RESULTS_DIR, f"{target}_shared_split.csv"),
+        index=True
+    )
+
+    train_texts = [texts[i] for i in train_indices]
+    val_texts = [texts[i] for i in val_indices]
+    test_texts = [texts[i] for i in test_indices]
+
+    y_train = labels[train_indices]
+    y_val = labels[val_indices]
+    y_test = labels[test_indices]
+
+    # ANN uses mean-pooled FastText vectors
+    X_train_ann = get_mean_vectors(train_texts)
+    X_val_ann = get_mean_vectors(val_texts)
+    X_test_ann = get_mean_vectors(test_texts)
 
     train_ann(
-        X_train, X_test, y_train, y_test, target, encoder.classes_
+        X_train_ann, X_val_ann, X_test_ann,
+        y_train, y_val, y_test,
+        class_names, target, test_texts
     )
 
+    # RNN uses ordered FastText word-vector sequences
     train_rnn(
-        X_train, X_test, y_train, y_test, target, encoder.classes_
+        train_texts, val_texts, test_texts,
+        y_train, y_val, y_test,
+        class_names, target
     )
 
 
 print("\n================================")
 print("MEMBER 1 WORK COMPLETED!")
-print("ANN and RNN results are saved in the results folder.")
+print("ANN and RNN results saved in results/assignment3.")
 print("================================")
